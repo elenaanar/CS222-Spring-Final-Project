@@ -16,7 +16,7 @@ import {
 import { suggestContinuations } from './continuationSuggester.js';
 import { reviewCitations } from './citationReviewer.js';
 import { planFigures, generateFigure } from './figurePlanner.js';
-import { getLlmConfig, toHttpError } from './llm.js';
+import { getLlmConfig, getModelCooldowns, toHttpError } from './llm.js';
 
 export const app = express();
 const port = Number(process.env.PORT || 8787);
@@ -59,10 +59,11 @@ app.get('/api/health', (_request, response) => {
     fallbackModel: config.fallbackModel || null,
     problems: config.problems,
     warnings: config.warnings,
+    modelCooldowns: getModelCooldowns(),
     semanticScholarKey: Boolean(String(process.env.SEMANTIC_SCHOLAR_API_KEY || '').trim()),
     // Shown as a banner by the app. Set in simulation mode so fake output is never mistaken for real.
     notice: process.env.SIM_MODE === '1'
-      ? 'SIMULATION MODE: AI and literature results are fake (no tokens used). Control failures at http://127.0.0.1:8790/control'
+      ? `SIMULATION MODE: AI and literature results are fake (no tokens used). Control failures at http://127.0.0.1:${process.env.SIM_PORT || 8790}/control`
       : ''
   });
 });

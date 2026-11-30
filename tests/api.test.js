@@ -25,10 +25,11 @@ after(async () => {
   await fake.close();
 });
 
-beforeEach(() => {
+beforeEach(async () => {
   fake.reset();
   useFakeEnv(fake);
   clearLiteratureCache();
+  (await import('../server/llm.js')).resetModelCooldowns();
 });
 
 async function post(path, body) {

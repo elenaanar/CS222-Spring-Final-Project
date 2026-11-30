@@ -4,12 +4,12 @@
 import { after, before, beforeEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { startFakeServices, useFakeEnv } from '../sim/fakeServices.js';
-import { callLlmJson, LlmError, parseJsonObject } from '../server/llm.js';
+import { callLlmJson, getModelCooldowns, LlmError, parseJsonObject, resetModelCooldowns } from '../server/llm.js';
 
 let fake;
 before(async () => { fake = await startFakeServices(); });
 after(async () => { await fake.close(); });
-beforeEach(() => { fake.reset(); useFakeEnv(fake); });
+beforeEach(() => { fake.reset(); useFakeEnv(fake); resetModelCooldowns(); });
 
 const ask = (extra = {}) => callLlmJson({ task: 'test', systemPrompt: 'Return JSON.', payload: { q: 1 }, ...extra });
 
@@ -46,6 +46,20 @@ describe('reliability ladder', () => {
     assert.deepEqual(await ask(), { ok: true });
   });
 
+  test('a request cut after a long wait is not retried on the same model', async () => {
+    useFakeEnv(fake, { LLM_LONG_DROP_MS: '50' });
+    fake.gemini = (call) => (call.model === 'gemini-2.5-flash' ? { delayMs: 80, hangup: true } : { json: { ok: true } });
+    assert.deepEqual(await ask(), { ok: true });
+    assert.deepEqual(fake.callsTo('gemini').map((c) => c.model), ['gemini-2.5-flash', 'gemini-flash-lite-latest']);
+  });
+
+  test('a quick connection blip is still retried on the same model', async () => {
+    let n = 0;
+    fake.gemini = () => (++n === 1 ? { hangup: true } : { json: { ok: true } });
+    await ask();
+    assert.deepEqual(fake.callsTo('gemini').map((c) => c.model), ['gemini-2.5-flash', 'gemini-2.5-flash']);
+  });
+
   test('a rejected request (bad key) fails immediately with a clear error', async () => {
     fake.gemini = () => ({ status: 400, message: 'API key not valid.' });
     await assert.rejects(ask(), (error) => error instanceof LlmError && error.code === 'bad_request' && /API key not valid/.test(error.message));
@@ -67,6 +81,46 @@ describe('reliability ladder', () => {
   test('when both models fail, the error is surfaced (no fake output)', async () => {
     fake.gemini = () => ({ status: 503, message: 'overloaded' });
     await assert.rejects(ask(), (error) => error.code === 'provider_error');
+  });
+});
+
+describe('circuit breaker (remembering a failed model)', () => {
+  test('after the main model fails over, the next request goes straight to the backup', async () => {
+    fake.gemini = (call) => (call.model === 'gemini-2.5-flash' ? { status: 503, message: 'overloaded' } : { json: { ok: true } });
+    await ask();
+    fake.reset();
+    await ask();
+    assert.deepEqual(fake.callsTo('gemini').map((c) => c.model), ['gemini-flash-lite-latest'], 'no wasted retries on the broken model');
+    assert.equal(getModelCooldowns()[0].model, 'gemini-2.5-flash');
+  });
+
+  test('after the cooldown ends, the main model is tried again', async () => {
+    useFakeEnv(fake, { LLM_COOLDOWN_MS: '0' });
+    let mainDown = true;
+    fake.gemini = (call) => (call.model === 'gemini-2.5-flash' && mainDown ? { status: 503, message: 'overloaded' } : { json: { from: call.model } });
+    await ask();
+    mainDown = false;
+    fake.reset();
+    assert.deepEqual(await ask(), { from: 'gemini-2.5-flash' });
+  });
+
+  test('a model on cooldown is still tried as a last resort if the backup also fails', async () => {
+    let phase = 1;
+    fake.gemini = (call) => {
+      if (phase === 1) return call.model === 'gemini-2.5-flash' ? { status: 503, message: 'overloaded' } : { json: {} };
+      return call.model === 'gemini-2.5-flash' ? { json: { from: 'main' } } : { status: 503, message: 'backup overloaded' };
+    };
+    await ask();
+    phase = 2;
+    fake.reset();
+    assert.deepEqual(await ask(), { from: 'main' });
+    assert.deepEqual([...new Set(fake.callsTo('gemini').map((c) => c.model))], ['gemini-flash-lite-latest', 'gemini-2.5-flash']);
+  });
+
+  test('a dropped connection does not put the model on cooldown (it is usually one long request)', async () => {
+    fake.gemini = (call) => (call.model === 'gemini-2.5-flash' ? { hangup: true } : { json: {} });
+    await ask();
+    assert.deepEqual(getModelCooldowns(), []);
   });
 });
 

@@ -1663,6 +1663,15 @@ function App() {
                         <span>
                           Deduped: {literature.dedupeStats?.unique || literature.papers.length} unique from {literature.dedupeStats?.raw || literature.papers.length} fetched
                         </span>
+                        <span>
+                          {(() => {
+                            // A paper found on both sources has source "mixed" and counts toward both.
+                            const fromS2 = literature.papers.filter((paper) => paper.source === 'semantic-scholar' || paper.source === 'mixed').length;
+                            const fromArxiv = literature.papers.filter((paper) => paper.source === 'arxiv' || paper.source === 'mixed').length;
+                            const both = literature.papers.filter((paper) => paper.source === 'mixed').length;
+                            return `Final: ${literature.papers.length} | from Semantic Scholar: ${fromS2} | from arXiv: ${fromArxiv}${both ? ` (${both} in both)` : ''}`;
+                          })()}
+                        </span>
                       </div>
                     </>
                   ) : (

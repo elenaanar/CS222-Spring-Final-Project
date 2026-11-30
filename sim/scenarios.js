@@ -5,17 +5,22 @@
 // actual topic so the workflow looks realistic. A control state picks a
 // failure scenario so you can watch how the real app handles it.
 
+// scope "model": the model itself is down, so it affects every AI step (the
+//   step selector does not apply), which is how real outages behave.
+// scope "request": a problem with individual requests; the step selector
+//   limits it to one step.
+// scope "literature": affects the paper sources only.
 export const SCENARIOS = {
-  normal: 'Everything works',
-  'overloaded-recovers': 'Gemini "high demand" (503) twice, then works: watch retries',
-  'overloaded-fallback': 'Main model keeps returning 503: watch the switch to the backup model',
-  quota: 'Main model quota exhausted (429): straight to the backup model',
-  'connection-drop': 'Main model connection drops (like the 60s cut): backup model takes over',
-  outage: 'Both models down: the step must fail loudly',
-  'bad-json': 'Model replies with broken JSON: retried once, then fails',
-  's2-ratelimited': 'Semantic Scholar rate-limited (429): literature shows a warning',
-  's2-bad-key': 'Semantic Scholar rejects the API key (403): literature says to check .env',
-  'arxiv-down': 'arXiv returns 503: literature continues with Semantic Scholar only'
+  normal: { label: 'Everything works', scope: 'none' },
+  'overloaded-recovers': { label: 'Gemini "high demand" (503) twice per request, then works: watch retries', scope: 'request' },
+  'overloaded-fallback': { label: 'Main model down (503): switch to backup, then later steps skip the main model', scope: 'model' },
+  quota: { label: 'Main model quota exhausted (429): backup model for every step', scope: 'model' },
+  'connection-drop': { label: 'Long requests get cut at "60s" (shown 10× faster, 6s): backup takes over without retrying', scope: 'request' },
+  outage: { label: 'Both models down: every AI step must fail loudly', scope: 'model' },
+  'bad-json': { label: 'Model replies with broken JSON: the step fails loudly', scope: 'request' },
+  's2-ratelimited': { label: 'Semantic Scholar rate-limited (429): literature shows a warning', scope: 'literature' },
+  's2-bad-key': { label: 'Semantic Scholar rejects the API key (403): literature says to check .env', scope: 'literature' },
+  'arxiv-down': { label: 'arXiv returns 503: literature continues with Semantic Scholar only', scope: 'literature' }
 };
 
 // Step names as the server labels them (X-Sim-Task header) → friendly names.
@@ -38,6 +43,14 @@ export function createSimState() {
 
 // ─── Failure injection ────────────────────────────────────────────────────────
 
+// Steps whose real requests can run past 60s, so the proxy cut can hit them.
+// Short steps (Extract, query rewrite, ranking) finish before the cut.
+const LONG_TASKS = new Set(['draft', 'review-critique', 'citation-review']);
+
+// The simulation compresses time 10×: a real 60s cut happens after 6s. The sim
+// server sets LLM_LONG_DROP_MS to match (4.5s ≈ the real 45s threshold).
+export const SIM_CUT_MS = 6000;
+
 function targeted(state, task) {
   if (state.target === 'all') return true;
   return state.target.endsWith(':') ? task.startsWith(state.target) : task === state.target;
@@ -45,7 +58,8 @@ function targeted(state, task) {
 
 /** Decide whether this Gemini call should fail, given the scenario. Returns a failure or null. */
 function geminiFailure(state, call, primaryModel) {
-  if (!targeted(state, call.task)) return null;
+  const scope = SCENARIOS[state.scenario]?.scope;
+  if (scope === 'request' && !targeted(state, call.task)) return null;
   const isPrimary = call.model === primaryModel;
   switch (state.scenario) {
     case 'overloaded-recovers': {
@@ -63,7 +77,9 @@ function geminiFailure(state, call, primaryModel) {
     case 'quota':
       return isPrimary ? { status: 429, message: 'You exceeded your current quota, please check your plan and billing details.' } : null;
     case 'connection-drop':
-      return isPrimary ? { hangup: true } : null;
+      // Only long requests on the slower main model get cut, like the real proxy drop.
+      if (state.target === 'all' && !LONG_TASKS.has(call.task)) return null;
+      return isPrimary ? { hangup: true, delayMs: SIM_CUT_MS } : null;
     case 'outage':
       return { status: 503, message: 'The service is currently unavailable.' };
     case 'bad-json':
@@ -83,7 +99,7 @@ export function createHandlers(state, { primaryModel }) {
   return {
     gemini(call) {
       const failure = geminiFailure(state, call, primaryModel);
-      if (failure) return { delayMs: failure.hangup ? Math.min(state.latencyMs, 1500) : 300, ...failure };
+      if (failure) return { delayMs: 300, ...failure };
       const payload = safeParse(call.userText);
       const build = REPLIES[call.task] || REPLIES[call.task.split(':')[0]];
       return { delayMs: latency(call.task), json: build ? build(payload, call) : {} };
