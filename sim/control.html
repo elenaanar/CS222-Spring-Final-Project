@@ -32,8 +32,13 @@
   <div>
     <fieldset id="scenarios"><legend>Scenario</legend></fieldset>
     <fieldset>
-      <legend>Apply AI failures to</legend>
+      <legend>Apply to step</legend>
       <select id="target"></select>
+      <div class="row" id="targetNote" style="margin-top:6px"></div>
+    </fieldset>
+    <fieldset>
+      <legend>Model cooldowns (circuit breaker)</legend>
+      <div id="cooldowns" class="row">none</div>
     </fieldset>
     <fieldset>
       <legend>Fake AI response time</legend>
@@ -64,12 +69,22 @@ async function api(method, body) {
 
 function renderControls(data) {
   meta = data;
-  $('scenarios').innerHTML = '<legend>Scenario</legend>' + Object.entries(data.scenarios).map(([id, label]) =>
-    `<label class="opt"><input type="radio" name="scenario" value="${id}" ${data.state.scenario === id ? 'checked' : ''}> <span>${label}</span></label>`).join('');
+  $('scenarios').innerHTML = '<legend>Scenario</legend>' + Object.entries(data.scenarios).map(([id, info]) =>
+    `<label class="opt"><input type="radio" name="scenario" value="${id}" ${data.state.scenario === id ? 'checked' : ''}> <span>${info.label}</span></label>`).join('');
   $('target').innerHTML = Object.entries(data.targets).map(([id, label]) => `<option value="${id}" ${data.state.target === id ? 'selected' : ''}>${label}</option>`).join('');
   $('latency').value = data.state.latencyMs;
   $('latencyLabel').textContent = (data.state.latencyMs / 1000).toFixed(1) + ' s';
-  document.querySelectorAll('input[name=scenario]').forEach((el) => el.addEventListener('change', () => api('POST', { scenario: el.value })));
+  document.querySelectorAll('input[name=scenario]').forEach((el) => el.addEventListener('change', () => { meta.state.scenario = el.value; updateTargetNote(); api('POST', { scenario: el.value }); }));
+  updateTargetNote();
+}
+
+function updateTargetNote() {
+  const scope = meta.scenarios[meta.state.scenario]?.scope;
+  const applies = scope === 'request';
+  $('target').disabled = !applies;
+  $('targetNote').textContent = applies ? 'This scenario only affects the selected step.'
+    : scope === 'model' ? 'Model outages affect every step, like a real outage.'
+      : scope === 'literature' ? 'Affects the paper sources only.' : '';
 }
 
 $('target').addEventListener('change', (e) => api('POST', { target: e.target.value }));
@@ -87,6 +102,9 @@ async function poll() {
     const data = await api('GET');
     if (!meta) renderControls(data);
     $('count').textContent = data.calls.length;
+    $('cooldowns').innerHTML = data.cooldowns.length
+      ? data.cooldowns.map((c) => `<span class="bad">${c.model}</span>&nbsp;skipped for ${c.secondsLeft}s (${c.reason})`).join('<br>')
+      : 'none: all models are tried in normal order';
     $('log').innerHTML = data.calls.slice().reverse().slice(0, 40).map((c) => `<tr>
       <td>${new Date(c.at).toLocaleTimeString()}</td>
       <td>${c.service}</td>

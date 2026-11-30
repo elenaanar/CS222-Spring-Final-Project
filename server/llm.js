@@ -121,13 +121,15 @@ export function assertLlmConfigured(task = '') {
 export async function callLlm({ task, systemPrompt, payload, temperature = 0.2, json = true, thinking = true, maxOutputTokens, schema }) {
   const config = assertLlmConfigured(task);
   const userText = typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2);
-  const models = [config.model, config.fallbackModel].filter(Boolean);
+  const models = orderByHealth([config.model, config.fallbackModel].filter(Boolean), task);
 
   let lastError;
   for (const [index, model] of models.entries()) {
-    if (index > 0) log(task, `primary model failed (${lastError.message}) → switching to fallback model ${model}`);
+    if (index > 0) log(task, `${models[index - 1]} failed (${lastError.message}) → switching to ${model}`);
     try {
-      return await callWithRetries({ config, model, task, systemPrompt, userText, temperature, json, thinking, maxOutputTokens, schema });
+      const text = await callWithRetries({ config, model, task, systemPrompt, userText, temperature, json, thinking, maxOutputTokens, schema });
+      if (modelCooldowns.delete(model)) log(task, `${model} is responding again; cooldown cleared`);
+      return text;
     } catch (error) {
       lastError = error;
       // Move down the ladder for failures a different model might avoid. Network
@@ -135,9 +137,61 @@ export async function callLlm({ task, systemPrompt, payload, temperature = 0.2, 
       // model is usually faster.
       const fallbackWorthy = error instanceof LlmError && ['rate_limited', 'quota_exhausted', 'provider_error', 'timeout', 'network'].includes(error.code);
       if (!fallbackWorthy) throw error;
+      startCooldown(model, error, task);
     }
   }
   throw lastError;
+}
+
+// ─── Circuit breaker ──────────────────────────────────────────────────────────
+// When a model is overloaded or out of quota, every following request would
+// otherwise waste its retries on it before falling back. Instead, a model that
+// fails this way is put on cooldown: later requests go to the other model
+// first, and the failed one is only tried as a last resort until the cooldown
+// ends. Network drops and timeouts do not trip it: those are usually caused by
+// one long request (e.g. a proxy cutting connections at 60s), not the model.
+
+const modelCooldowns = new Map(); // model → { until, reason }
+
+function cooldownMs(code) {
+  const base = Number(process.env.LLM_COOLDOWN_MS) >= 0 && process.env.LLM_COOLDOWN_MS !== undefined && process.env.LLM_COOLDOWN_MS !== ''
+    ? Number(process.env.LLM_COOLDOWN_MS)
+    : 60000;
+  // Quota rarely comes back within minutes.
+  return code === 'quota_exhausted' ? base * 15 : base;
+}
+
+function startCooldown(model, error, task) {
+  if (!['provider_error', 'rate_limited', 'quota_exhausted'].includes(error.code)) return;
+  const ms = cooldownMs(error.code);
+  modelCooldowns.set(model, { until: Date.now() + ms, reason: error.code });
+  log(task, `${model} on cooldown for ${Math.round(ms / 1000)}s (${error.code}); later requests will try other models first`);
+}
+
+function orderByHealth(models, task) {
+  const now = Date.now();
+  for (const [model, info] of modelCooldowns) {
+    if (info.until <= now) modelCooldowns.delete(model);
+  }
+  const healthy = models.filter((model) => !modelCooldowns.has(model));
+  const cooling = models.filter((model) => modelCooldowns.has(model));
+  if (cooling.length && healthy.length) {
+    log(task, `skipping ${cooling.join(', ')} (on cooldown) → using ${healthy[0]} first`);
+  }
+  return [...healthy, ...cooling];
+}
+
+/** Current cooldowns, for the health endpoint. */
+export function getModelCooldowns() {
+  const now = Date.now();
+  return [...modelCooldowns.entries()]
+    .filter(([, info]) => info.until > now)
+    .map(([model, info]) => ({ model, reason: info.reason, secondsLeft: Math.ceil((info.until - now) / 1000) }));
+}
+
+/** Clear all cooldowns (used by tests and the simulation control panel). */
+export function resetModelCooldowns() {
+  modelCooldowns.clear();
 }
 
 /**
@@ -175,8 +229,15 @@ async function callWithRetries({ config, model, task, ...rest }) {
       return text;
     } catch (error) {
       lastError = error;
-      log(task, `✗ ${error.code || 'error'} after ${Date.now() - t0}ms: ${error.message}`);
+      const elapsed = Date.now() - t0;
+      log(task, `✗ ${error.code || 'error'} after ${elapsed}ms: ${error.message}`);
       if (!(error instanceof LlmError) || !error.retryable || attempt === MAX_ATTEMPTS_PER_MODEL) throw error;
+      // A request cut after a long wait (e.g. a proxy closing idle connections at
+      // 60s) or a timeout would most likely be cut again: skip to the next model.
+      if (error.code === 'timeout' || (error.code === 'network' && elapsed >= longDropMs())) {
+        log(task, `long request was cut after ${Math.round(elapsed / 1000)}s; not retrying ${model}`);
+        throw error;
+      }
       const delay = error.retryAfterMs ?? backoffDelay(attempt);
       if (delay > MAX_HONOURED_RETRY_DELAY_MS) throw error; // long waits: move to fallback model instead
       log(task, `retrying in ${Math.round(delay / 1000)}s`);
@@ -184,6 +245,12 @@ async function callWithRetries({ config, model, task, ...rest }) {
     }
   }
   throw lastError;
+}
+
+// A network failure after this long is treated as a cut long request, not a blip.
+function longDropMs() {
+  const value = Number(process.env.LLM_LONG_DROP_MS);
+  return Number.isFinite(value) && value > 0 ? value : 45000;
 }
 
 // Tests set LLM_RETRY_SCALE=0 so retries happen instantly.

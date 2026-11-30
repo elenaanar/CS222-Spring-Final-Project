@@ -143,6 +143,8 @@ export function useFakeEnv(fake, overrides = {}) {
     LLM_FALLBACK_MODEL: 'gemini-flash-lite-latest',
     LLM_RETRY_SCALE: '0',
     LLM_TIMEOUT_MS: '5000',
+    LLM_COOLDOWN_MS: '60000',
+    LLM_LONG_DROP_MS: '45000',
     S2_API_URL: `${fake.baseUrl}/s2`,
     ARXIV_API_URL: `${fake.baseUrl}/arxiv`,
     SEMANTIC_SCHOLAR_API_KEY: '',
