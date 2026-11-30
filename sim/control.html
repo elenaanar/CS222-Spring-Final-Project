@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Simulation control</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --muted: #888; --ok: #2f8a4c; --bad: #c0442b; --warn: #b7791f; }
+  body { font: 14px/1.45 system-ui, sans-serif; margin: 0; padding: 20px 24px; max-width: 980px; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  p.sub { margin: 0 0 18px; color: var(--muted); }
+  .grid { display: grid; grid-template-columns: 1.3fr 1fr; gap: 24px; align-items: start; }
+  fieldset { border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px 12px; margin: 0 0 14px; }
+  legend { font-weight: 600; padding: 0 4px; }
+  label.opt { display: flex; gap: 8px; padding: 4px 0; cursor: pointer; }
+  select, input[type=range] { width: 100%; }
+  .row { display: flex; justify-content: space-between; color: var(--muted); font-size: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 5px 6px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; }
+  td.task { white-space: normal; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); font-size: 12px; }
+  button { font: inherit; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--line); background: transparent; cursor: pointer; }
+</style>
+</head>
+<body>
+<h1>Simulation control</h1>
+<p class="sub">The app at <a href="http://127.0.0.1:5174" target="_blank">127.0.0.1:5174</a> is running its real code against fake AI and literature services. No tokens are used. Changes here apply to the next request.</p>
+
+<div class="grid">
+  <div>
+    <fieldset id="scenarios"><legend>Scenario</legend></fieldset>
+    <fieldset>
+      <legend>Apply AI failures to</legend>
+      <select id="target"></select>
+    </fieldset>
+    <fieldset>
+      <legend>Fake AI response time</legend>
+      <input id="latency" type="range" min="0" max="5000" step="100">
+      <div class="row"><span>instant</span><span id="latencyLabel"></span><span>5 s</span></div>
+    </fieldset>
+  </div>
+
+  <div>
+    <fieldset>
+      <legend>Live requests <span class="pill" id="count">0</span> <button id="clear" type="button">Clear</button></legend>
+      <table>
+        <thead><tr><th>Time</th><th>Service</th><th>Step / query</th><th>Model</th><th>Result</th></tr></thead>
+        <tbody id="log"></tbody>
+      </table>
+    </fieldset>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let meta = null;
+
+async function api(method, body) {
+  const response = await fetch('/control/state', { method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+  return response.json();
+}
+
+function renderControls(data) {
+  meta = data;
+  $('scenarios').innerHTML = '<legend>Scenario</legend>' + Object.entries(data.scenarios).map(([id, label]) =>
+    `<label class="opt"><input type="radio" name="scenario" value="${id}" ${data.state.scenario === id ? 'checked' : ''}> <span>${label}</span></label>`).join('');
+  $('target').innerHTML = Object.entries(data.targets).map(([id, label]) => `<option value="${id}" ${data.state.target === id ? 'selected' : ''}>${label}</option>`).join('');
+  $('latency').value = data.state.latencyMs;
+  $('latencyLabel').textContent = (data.state.latencyMs / 1000).toFixed(1) + ' s';
+  document.querySelectorAll('input[name=scenario]').forEach((el) => el.addEventListener('change', () => api('POST', { scenario: el.value })));
+}
+
+$('target').addEventListener('change', (e) => api('POST', { target: e.target.value }));
+$('latency').addEventListener('input', (e) => { $('latencyLabel').textContent = (e.target.value / 1000).toFixed(1) + ' s'; });
+$('latency').addEventListener('change', (e) => api('POST', { latencyMs: Number(e.target.value) }));
+$('clear').addEventListener('click', () => api('POST', { clearLog: true }));
+
+function cls(outcome) {
+  if (!outcome) return 'warn';
+  return outcome === 'ok' ? 'ok' : 'bad';
+}
+
+async function poll() {
+  try {
+    const data = await api('GET');
+    if (!meta) renderControls(data);
+    $('count').textContent = data.calls.length;
+    $('log').innerHTML = data.calls.slice().reverse().slice(0, 40).map((c) => `<tr>
+      <td>${new Date(c.at).toLocaleTimeString()}</td>
+      <td>${c.service}</td>
+      <td class="task">${c.task || c.query || ''}</td>
+      <td>${c.model || ''}</td>
+      <td class="${cls(c.outcome)}">${c.outcome || 'waiting…'}</td></tr>`).join('');
+  } catch { /* sim server restarting */ }
+  setTimeout(poll, 700);
+}
+poll();
+</script>
+</body>
+</html>

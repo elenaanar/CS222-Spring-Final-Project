@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import cors from 'cors';
 import express from 'express';
+import { fileURLToPath } from 'node:url';
 import { retrieveLiterature } from './literatureRetriever.js';
 import { proposalLatexToPdf } from './pdfExport.js';
 import {
@@ -12,189 +13,122 @@ import {
   reviseProposalFromCritique,
   startAgentSession
 } from './proposalGenerator.js';
-import { detectResearchGaps } from './researchGapDetector.js';
+import { suggestContinuations } from './continuationSuggester.js';
 import { reviewCitations } from './citationReviewer.js';
 import { planFigures, generateFigure } from './figurePlanner.js';
+import { getLlmConfig, toHttpError } from './llm.js';
 
-const app = express();
+export const app = express();
 const port = Number(process.env.PORT || 8787);
 
 app.use(cors({ origin: process.env.CORS_ORIGIN || true }));
 app.use(express.json({ limit: '1mb' }));
 
+class ValidationError extends Error {}
+
+function requireText(value, message) {
+  if (!String(value || '').trim()) throw new ValidationError(message);
+}
+
+/**
+ * Wrap a JSON endpoint. `step` is the user-facing name of the agent step, used
+ * in error messages so the UI can say exactly where the workflow stopped.
+ */
+function route(path, step, handler) {
+  app.post(path, async (request, response) => {
+    try {
+      response.json(await handler(request.body || {}));
+    } catch (error) {
+      if (error instanceof ValidationError) {
+        response.status(400).json({ error: error.message, step, code: 'invalid_input', retryable: false });
+        return;
+      }
+      const { status, body } = toHttpError(error, step);
+      console.error(`[api] ${path} → ${status} ${body.code}: ${body.detail}`);
+      response.status(status).json(body);
+    }
+  });
+}
+
 app.get('/api/health', (_request, response) => {
+  const config = getLlmConfig();
   response.json({
-    ok: true,
-    mode: process.env.LLM_API_KEY ? 'api-ready' : 'local-fallback'
+    ok: config.ready,
+    provider: config.provider,
+    model: config.model || null,
+    fallbackModel: config.fallbackModel || null,
+    problems: config.problems,
+    warnings: config.warnings,
+    semanticScholarKey: Boolean(String(process.env.SEMANTIC_SCHOLAR_API_KEY || '').trim()),
+    // Shown as a banner by the app. Set in simulation mode so fake output is never mistaken for real.
+    notice: process.env.SIM_MODE === '1'
+      ? 'SIMULATION MODE: AI and literature results are fake (no tokens used). Control failures at http://127.0.0.1:8790/control'
+      : ''
   });
 });
 
-app.post('/api/agent/start', async (request, response) => {
-  try {
-    const payload = request.body || {};
-
-    if (!String(payload.topic || '').trim()) {
-      response.status(400).json({ error: 'Topic is required.' });
-      return;
-    }
-
-    response.json(await startAgentSession(payload));
-  } catch (error) {
-    response.status(500).json({
-      error: 'Agent start failed.',
-      detail: error instanceof Error ? error.message : String(error)
-    });
-  }
+route('/api/agent/start', 'Extract', (payload) => {
+  requireText(payload.topic, 'Topic is required.');
+  return startAgentSession(payload);
 });
 
-app.post('/api/agent/answer', async (request, response) => {
-  try {
-    const payload = request.body || {};
-
-    if (!String(payload.answer || '').trim()) {
-      response.status(400).json({ error: 'Answer is required.' });
-      return;
-    }
-
-    response.json(await answerAgentQuestion(payload));
-  } catch (error) {
-    response.status(500).json({
-      error: 'Answer integration failed.',
-      detail: error instanceof Error ? error.message : String(error)
-    });
-  }
+route('/api/agent/answer', 'Integrate input', (payload) => {
+  requireText(payload.answer, 'Answer is required.');
+  return answerAgentQuestion(payload);
 });
 
-app.post('/api/proposal', async (request, response) => {
-  try {
-    const payload = request.body || {};
-
-    if (!String(payload.topic || '').trim()) {
-      response.status(400).json({ error: 'Topic is required.' });
-      return;
-    }
-
-    const result = await generateProposal(payload);
-    response.json(result);
-  } catch (error) {
-    response.status(500).json({
-      error: 'Proposal generation failed.',
-      detail: error instanceof Error ? error.message : String(error)
-    });
-  }
+route('/api/proposal', 'Draft', (payload) => {
+  requireText(payload.topic, 'Topic is required.');
+  return generateProposal(payload);
 });
 
-app.post('/api/literature', async (request, response) => {
-  try {
-    const payload = request.body || {};
-
-    if (!String(payload.topic || '').trim()) {
-      response.status(400).json({ error: 'Topic is required.' });
-      return;
-    }
-
-    response.json(await retrieveLiterature(payload));
-  } catch (error) {
-    response.status(500).json({
-      error: 'Literature retrieval failed.',
-      detail: error instanceof Error ? error.message : String(error)
-    });
-  }
+route('/api/literature', 'Literature search', (payload) => {
+  requireText(payload.topic, 'Topic is required.');
+  return retrieveLiterature(payload);
 });
 
-app.post('/api/research-gaps', async (request, response) => {
-  try {
-    const payload = request.body || {};
-
-    if (!String(payload.topic || '').trim()) {
-      response.status(400).json({ error: 'Topic is required.' });
-      return;
-    }
-
-    if (!Array.isArray(payload.papers) || !payload.papers.length) {
-      response.status(400).json({ error: 'papers is required.' });
-      return;
-    }
-
-    response.json(await detectResearchGaps(payload));
-  } catch (error) {
-    response.status(500).json({
-      error: 'Research gap detection failed.',
-      detail: error instanceof Error ? error.message : String(error)
-    });
-  }
+route('/api/continuations', 'Continuation suggestions', (payload) => {
+  requireText(payload.topic, 'Topic is required.');
+  if (!Array.isArray(payload.papers) || !payload.papers.length) throw new ValidationError('papers is required.');
+  return suggestContinuations(payload);
 });
 
-app.post('/api/eval-report', async (request, response) => {
-  try {
-    const payload = request.body || {};
-    if (!String(payload.project?.topic || payload.project?.title || payload.topic || '').trim()) {
-      response.status(400).json({ error: 'Project topic is required.' });
-      return;
-    }
-    response.json(await generateEvalReport(payload));
-  } catch (error) {
-    response.status(500).json({
-      error: 'Evaluation report generation failed.',
-      detail: error instanceof Error ? error.message : String(error)
-    });
-  }
+route('/api/eval-report', 'Evaluation report', (payload) => {
+  requireText(payload.project?.topic || payload.project?.title || payload.topic, 'Project topic is required.');
+  return generateEvalReport(payload);
 });
 
-app.post('/api/review/patch', async (request, response) => {
-  try {
-    const payload = request.body || {};
-    if (!String(payload.proposalLatex || '').trim()) {
-      response.status(400).json({ error: 'proposalLatex is required.' });
-      return;
-    }
-    if (!Array.isArray(payload.selectedCritiques) || (!payload.selectedCritiques.length && !String(payload.userInstruction || '').trim())) {
-      response.status(400).json({ error: 'selectedCritiques or userInstruction is required.' });
-      return;
-    }
-    response.json(await patchProposal(payload));
-  } catch (error) {
-    response.status(500).json({
-      error: 'Proposal patch failed.',
-      detail: error instanceof Error ? error.message : String(error)
-    });
+route('/api/review/patch', 'Apply edits', (payload) => {
+  requireText(payload.proposalLatex, 'proposalLatex is required.');
+  if (!Array.isArray(payload.selectedCritiques) || (!payload.selectedCritiques.length && !String(payload.userInstruction || '').trim())) {
+    throw new ValidationError('selectedCritiques or userInstruction is required.');
   }
+  return patchProposal(payload);
 });
 
-app.post('/api/review/critique', async (request, response) => {
-  try {
-    const payload = request.body || {};
-
-    if (!String(payload?.project?.title || payload?.project?.topic || payload?.topic || '').trim()) {
-      response.status(400).json({ error: 'Project topic or title is required.' });
-      return;
-    }
-
-    response.json(await critiqueProposal(payload));
-  } catch (error) {
-    response.status(500).json({
-      error: 'Reviewer critique failed.',
-      detail: error instanceof Error ? error.message : String(error)
-    });
-  }
+route('/api/review/critique', 'Reviewer critique', (payload) => {
+  requireText(payload?.project?.title || payload?.project?.topic || payload?.topic, 'Project topic or title is required.');
+  return critiqueProposal(payload);
 });
 
-app.post('/api/review/revise', async (request, response) => {
-  try {
-    const payload = request.body || {};
+route('/api/review/revise', 'Reviewer revision', (payload) => {
+  if (!payload.project) throw new ValidationError('project is required.');
+  return reviseProposalFromCritique(payload);
+});
 
-    if (!payload.project) {
-      response.status(400).json({ error: 'project is required.' });
-      return;
-    }
+route('/api/citations/review', 'Citation review', (payload) => {
+  requireText(payload.proposalLatex, 'proposalLatex is required.');
+  return reviewCitations(payload);
+});
 
-    response.json(await reviseProposalFromCritique(payload));
-  } catch (error) {
-    response.status(500).json({
-      error: 'Reviewer revision failed.',
-      detail: error instanceof Error ? error.message : String(error)
-    });
-  }
+route('/api/figures/plan', 'Figure planning', (payload) => {
+  requireText(payload.proposalLatex, 'proposalLatex is required.');
+  return planFigures(payload);
+});
+
+route('/api/figures/generate', 'Figure generation', (payload) => {
+  if (!payload.suggestion?.type) throw new ValidationError('suggestion.type is required.');
+  return generateFigure(payload);
 });
 
 app.post('/api/export/pdf', async (request, response) => {
@@ -203,7 +137,7 @@ app.post('/api/export/pdf', async (request, response) => {
     const latex = String(payload.proposalLatex || '').trim();
 
     if (!latex) {
-      response.status(400).json({ error: 'proposalLatex is required.' });
+      response.status(400).json({ error: 'proposalLatex is required.', step: 'PDF export', code: 'invalid_input' });
       return;
     }
 
@@ -216,53 +150,22 @@ app.post('/api/export/pdf', async (request, response) => {
   } catch (error) {
     response.status(500).json({
       error: 'PDF export failed.',
+      step: 'PDF export',
+      code: 'latex_error',
       detail: error instanceof Error ? error.message : String(error)
     });
   }
 });
 
-app.post('/api/citations/review', async (request, response) => {
-  try {
-    const payload = request.body || {};
-    if (!String(payload.proposalLatex || '').trim()) {
-      response.status(400).json({ error: 'proposalLatex is required.' });
-      return;
-    }
-    response.json(await reviewCitations(payload));
-  } catch (error) {
-    response.status(500).json({
-      error: 'Citation review failed.',
-      detail: error instanceof Error ? error.message : String(error)
-    });
-  }
-});
-
-app.post('/api/figures/plan', async (request, response) => {
-  try {
-    const payload = request.body || {};
-    if (!String(payload.proposalLatex || '').trim()) {
-      response.status(400).json({ error: 'proposalLatex is required.' });
-      return;
-    }
-    response.json(await planFigures(payload));
-  } catch (error) {
-    response.status(500).json({ error: 'Figure planning failed.', detail: error instanceof Error ? error.message : String(error) });
-  }
-});
-
-app.post('/api/figures/generate', async (request, response) => {
-  try {
-    const payload = request.body || {};
-    if (!payload.suggestion?.type) {
-      response.status(400).json({ error: 'suggestion.type is required.' });
-      return;
-    }
-    response.json(await generateFigure(payload));
-  } catch (error) {
-    response.status(500).json({ error: 'Figure generation failed.', detail: error instanceof Error ? error.message : String(error) });
-  }
-});
-
-app.listen(port, () => {
+// Only start listening when run directly (node server/index.js); tests import `app`.
+if (process.argv[1] === fileURLToPath(import.meta.url)) app.listen(port, () => {
+  const config = getLlmConfig();
   console.log(`Proposal API listening on http://127.0.0.1:${port}`);
+  if (config.ready) {
+    console.log(`AI model: ${config.provider} / ${config.model}${config.fallbackModel ? ` (fallback: ${config.fallbackModel})` : ''}`);
+  }
+  config.warnings.forEach((warning) => console.warn(`⚠ ${warning}`));
+  if (!config.ready) {
+    console.warn(`⚠ AI model NOT configured: ${config.problems.join('; ')}. Agent steps will fail until .env is fixed.`);
+  }
 });

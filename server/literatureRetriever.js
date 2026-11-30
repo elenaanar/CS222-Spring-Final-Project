@@ -1,3 +1,12 @@
+// Literature search: fetches candidate papers from Semantic Scholar and arXiv,
+// removes duplicates, then asks the LLM to rank and summarize them.
+//
+// Source failures are reported back (sourceStatus) instead of silently
+// returning fewer papers. If ranking fails, the real papers are still returned
+// unranked, with ranking.ok = false so the UI can say so.
+
+import { callLlmJson, isLlmConfigured } from './llm.js';
+
 function log(tag, msg) {
   console.log(`[literature:${tag}] ${msg}`);
 }
@@ -5,144 +14,172 @@ function log(tag, msg) {
 const DEFAULT_QUERY_COUNT = 3;
 const DEFAULT_MAX_PER_QUERY = 12;
 const DEFAULT_TOP_PAPERS = 36;
+const MAX_RETURNED_PAPERS = 24;
+// Semantic Scholar etiquette: keyed accounts start at 1 request/second, and
+// the unauthenticated pool is shared, so requests are paced, retried with
+// exponential backoff, and identical searches are cached for an hour.
+const S2_MAX_RETRIES = 3;
+const S2_BASE_BACKOFF_MS = 1000;
+const S2_MIN_INTERVAL_MS = 1100;
+const CACHE_TTL_MS = 60 * 60 * 1000;
+const searchCache = new Map();
+let lastS2RequestAt = 0;
+
+function s2BaseUrl() {
+  return (clean(process.env.S2_API_URL) || 'https://api.semanticscholar.org/graph/v1').replace(/\/$/, '');
+}
+
+function arxivBaseUrl() {
+  return (clean(process.env.ARXIV_API_URL) || 'https://export.arxiv.org/api').replace(/\/$/, '');
+}
+
+function backoffScale() {
+  const scale = Number(process.env.LLM_RETRY_SCALE);
+  return Number.isFinite(scale) && scale >= 0 ? scale : 1;
+}
+
+async function cached(key, fn) {
+  const hit = searchCache.get(key);
+  if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.value;
+  const value = await fn();
+  if (!value.error) searchCache.set(key, { at: Date.now(), value });
+  return value;
+}
+
+export function clearLiteratureCache() {
+  searchCache.clear();
+}
+
+async function paceS2() {
+  const wait = lastS2RequestAt + S2_MIN_INTERVAL_MS * backoffScale() - Date.now();
+  if (wait > 0) await sleep(wait);
+  lastS2RequestAt = Date.now();
+}
 
 export async function retrieveLiterature(payload = {}) {
-    const topic = clean(payload.topic);
+  const topic = clean(payload.topic);
+  if (!topic) throw new Error('Topic is required for literature retrieval.');
 
-    if (!topic) {
-        throw new Error('Topic is required for literature retrieval.');
-    }
+  const queryCount = clampNumber(payload.queryCount, 1, 5, DEFAULT_QUERY_COUNT);
+  const maxPerQuery = clampNumber(payload.maxPerQuery, 10, 20, DEFAULT_MAX_PER_QUERY);
+  const topPapers = clampNumber(payload.topPapers, 10, 80, DEFAULT_TOP_PAPERS);
+  const enhanceWithAI = Boolean(payload.enhanceWithAI);
+  log('retrieve', `topic="${topic}" | enhanceWithAI=${enhanceWithAI} | queryCount=${queryCount} | maxPerQuery=${maxPerQuery}`);
 
-    const queryCount = clampNumber(payload.queryCount, 1, 5, DEFAULT_QUERY_COUNT);
-    const maxPerQuery = clampNumber(payload.maxPerQuery, 10, 20, DEFAULT_MAX_PER_QUERY);
-    const topPapers = clampNumber(payload.topPapers, 10, 80, DEFAULT_TOP_PAPERS);
-    log('retrieveLiterature', `topic="${topic}" | enhanceWithAI=${Boolean(payload.enhanceWithAI)} | queryCount=${queryCount} | maxPerQuery=${maxPerQuery}`);
+  const warnings = [];
+  const { queries, enhanced, warning: queryWarning } = await buildQueries(topic, queryCount, enhanceWithAI);
+  if (queryWarning) warnings.push(queryWarning);
+  log('retrieve', `queries: ${queries.map((q) => `"${q}"`).join(' | ')}`);
 
-    const rewrittenQueries = await rewriteQueries(topic, queryCount, Boolean(payload.enhanceWithAI));
-    log('retrieveLiterature', `queries: ${rewrittenQueries.map(q => `"${q}"`).join(' | ')}`);
-    const queryResults = await Promise.all(
-        rewrittenQueries.map((query) => fetchQueryPapers(query, maxPerQuery))
-    );
+  // arXiv tolerates parallel requests; Semantic Scholar's shared unauthenticated
+  // limit does not, so its queries run one after another.
+  const [arxivResults, s2Results] = await Promise.all([
+    Promise.all(queries.map((query) => cached(`arxiv|${query}|${maxPerQuery}`, () => fetchArxiv(query, maxPerQuery)))),
+    sequential(queries, (query) => cached(`s2|${query}|${maxPerQuery}`, () => fetchSemanticScholar(query, maxPerQuery)))
+  ]);
 
-    const rawCount = queryResults.reduce((sum, r) => sum + r.papers.length, 0);
-    const deduped = dedupePapers(queryResults.flatMap((result) => result.papers));
-    log('retrieveLiterature', `fetched ${rawCount} papers → ${deduped.length} unique after dedup`);
+  const sourceStatus = {
+    semanticScholar: summarizeSource(s2Results),
+    arxiv: summarizeSource(arxivResults)
+  };
+  if (!sourceStatus.semanticScholar.ok) {
+    warnings.push(`Semantic Scholar: ${sourceStatus.semanticScholar.error}${clean(process.env.SEMANTIC_SCHOLAR_API_KEY) ? '' : ' Add SEMANTIC_SCHOLAR_API_KEY to .env for reliable access.'}`);
+  }
+  if (!sourceStatus.arxiv.ok) warnings.push(`arXiv: ${sourceStatus.arxiv.error}`);
 
-    const ranked = await rankAndSummarizePapers({ topic, rewrittenQueries, papers: deduped.slice(0, topPapers) });
+  const rawPapers = [...s2Results, ...arxivResults].flatMap((result) => result.papers);
+  const deduped = dedupePapers(rawPapers);
+  log('retrieve', `fetched ${rawPapers.length} papers → ${deduped.length} unique | S2=${sourceStatus.semanticScholar.papers} arXiv=${sourceStatus.arxiv.papers}`);
 
-    return {
-        mode: isApiReady() ? 'api' : 'local-fallback',
-        provider: process.env.LLM_API_URL || 'local-fallback',
-        topic,
-        queriesEnhanced: Boolean(payload.enhanceWithAI) && isApiReady(),
-        queries: rewrittenQueries,
-        papers: ranked,
-        sourceStats: summarizeSources(queryResults),
-        dedupeStats: {
-            raw: queryResults.reduce((sum, item) => sum + item.papers.length, 0),
-            unique: deduped.length
-        }
-    };
+  if (!deduped.length) {
+    throw new Error(`No papers were found for "${topic}". ${warnings.join(' ')}`.trim());
+  }
+
+  const { papers, ranking } = await rankAndSummarizePapers({ topic, queries, papers: deduped.slice(0, topPapers) });
+  if (!ranking.ok) warnings.push(`Ranking failed, so papers are shown unranked: ${ranking.error}`);
+
+  return {
+    topic,
+    queriesEnhanced: enhanced,
+    queries,
+    papers,
+    ranking,
+    sourceStatus,
+    sourceStats: { semanticScholar: sourceStatus.semanticScholar.papers, arxiv: sourceStatus.arxiv.papers },
+    dedupeStats: { raw: rawPapers.length, unique: deduped.length },
+    warnings
+  };
 }
 
-async function rewriteQueries(topic, count, enhanceWithAI = false) {
-    if (!enhanceWithAI || !isApiReady()) {
-        const queries = deterministicQueries(topic, count);
-        log('rewriteQueries', `deterministic | ${queries.join(' | ')}`);
-        return queries;
-    }
-    log('rewriteQueries', `→ LLM query enhancement | model=${process.env.LLM_MODEL}`);
+async function sequential(items, fn) {
+  const results = [];
+  for (const item of items) results.push(await fn(item));
+  return results;
+}
 
-    const prompt = {
+function summarizeSource(results) {
+  const papers = results.reduce((sum, result) => sum + result.papers.length, 0);
+  const errors = [...new Set(results.map((result) => result.error).filter(Boolean))];
+  // A source counts as failed only if every query failed.
+  const ok = results.some((result) => !result.error);
+  return {
+    ok,
+    papers,
+    failedQueries: results.filter((result) => result.error).length,
+    error: ok ? '' : errors.join('; ') || 'request failed'
+  };
+}
+
+async function buildQueries(topic, count, enhanceWithAI) {
+  if (!enhanceWithAI) {
+    return { queries: deterministicQueries(topic, count), enhanced: false };
+  }
+  if (!isLlmConfigured()) {
+    return { queries: deterministicQueries(topic, count), enhanced: false, warning: 'AI query rewriting is unavailable (model not configured); used basic queries.' };
+  }
+
+  try {
+    const result = await callLlmJson({
+      task: 'literature:rewrite-queries',
+      systemPrompt: 'You rewrite broad research interests into high-quality academic literature search queries. Keep the meaning of the topic exactly; do not drift into neighbouring fields. Return strict JSON.',
+      thinking: false,
+      payload: {
         topic,
         constraints: [
-            'Return short academic search queries (3 to 10 words each).',
-            'Cover breadth and method diversity.',
-            'Prioritize recent and feasible CS/NLP directions.',
-            `Return exactly ${count} queries.`
+          'Return short academic search queries (3 to 10 words each).',
+          'The first query should be the topic itself, lightly cleaned up.',
+          'Cover breadth and method diversity within the topic.',
+          `Return exactly ${count} queries.`
         ],
-        outputContract: {
-            queries: ['query string']
-        }
-    };
-
-    try {
-        const result = await callLlmJson(
-            'You rewrite broad research interests into high-quality academic literature search queries. Return strict JSON.',
-            prompt
-        );
-        const queries = Array.isArray(result.queries) ? result.queries.map(clean).filter(Boolean) : [];
-        const deduped = [...new Set(queries)].slice(0, count);
-        if (deduped.length) {
-            log('rewriteQueries', `← LLM queries: ${deduped.join(' | ')}`);
-            return deduped;
-        }
-        log('rewriteQueries', 'LLM returned empty queries, falling back to deterministic');
-        return deterministicQueries(topic, count);
-    } catch (error) {
-        log('rewriteQueries', `LLM failed (${error.message}), using deterministic`);
-        return deterministicQueries(topic, count);
-    }
-}
-
-async function fetchQueryPapers(query, maxPerQuery) {
-    const [semanticScholar, arxiv] = await Promise.all([
-        fetchSemanticScholar(query, maxPerQuery),
-        fetchArxiv(query, maxPerQuery)
-    ]);
-
-    return {
-        query,
-        papers: [...semanticScholar, ...arxiv]
-    };
+        outputContract: { queries: ['query string'] }
+      }
+    });
+    const queries = [...new Set((Array.isArray(result.queries) ? result.queries : []).map(clean).filter(Boolean))].slice(0, count);
+    if (queries.length) return { queries, enhanced: true };
+    return { queries: deterministicQueries(topic, count), enhanced: false, warning: 'AI query rewriting returned no queries; used basic queries.' };
+  } catch (error) {
+    log('buildQueries', `LLM query rewriting failed: ${error.message}`);
+    return { queries: deterministicQueries(topic, count), enhanced: false, warning: `AI query rewriting failed (${error.message}); used basic queries.` };
+  }
 }
 
 async function fetchSemanticScholar(query, limit) {
-    const base = 'https://api.semanticscholar.org/graph/v1/paper/search';
-    const fields = [
-        'paperId',
-        'title',
-        'abstract',
-        'url',
-        'venue',
-        'year',
-        'authors',
-        'externalIds',
-        'citationCount',
-        'publicationTypes'
-    ].join(',');
+  const fields = ['paperId', 'title', 'abstract', 'url', 'venue', 'year', 'authors', 'externalIds', 'citationCount'].join(',');
+  const url = `${s2BaseUrl()}/paper/search?query=${encodeURIComponent(query)}&limit=${limit}&fields=${encodeURIComponent(fields)}`;
+  const headers = { Accept: 'application/json', 'User-Agent': 'proposal-workflow/1.0 (academic-literature-retrieval)' };
+  const apiKey = clean(process.env.SEMANTIC_SCHOLAR_API_KEY);
+  if (apiKey) headers['x-api-key'] = apiKey;
 
-    const headers = {
-        Accept: 'application/json',
-        'User-Agent': 'CS222-Research-Workflow/1.0 (academic-literature-retrieval)'
-    };
-    const apiKey = clean(process.env.SEMANTIC_SCHOLAR_API_KEY);
-
-    if (apiKey) {
-        headers['x-api-key'] = apiKey;
-    }
-
-    let data = await fetchSemanticScholarJson({ base, query, limit, fields, headers });
-
-    if (!data && !apiKey) {
-        const reducedLimit = Math.min(limit, 4);
-        data = await fetchSemanticScholarJson({
-            base,
-            query,
-            limit: reducedLimit,
-            fields,
-            headers
-        });
-    }
-
-    if (!data) {
-        return [];
-    }
-
-    const papers = Array.isArray(data?.data) ? data.data : [];
-
-    return papers
-        .map((paper) => normalizePaper({
+  let lastError = '';
+  for (let attempt = 0; attempt <= S2_MAX_RETRIES; attempt += 1) {
+    let retryAfterMs = null;
+    await paceS2();
+    try {
+      const response = await fetch(url, { headers, signal: AbortSignal.timeout(15000) });
+      if (response.ok) {
+        const data = await response.json();
+        const papers = (Array.isArray(data?.data) ? data.data : [])
+          .map((paper) => normalizePaper({
             source: 'semantic-scholar',
             query,
             paperId: paper.paperId,
@@ -154,285 +191,159 @@ async function fetchSemanticScholar(query, limit) {
             year: paper.year,
             citationCount: paper.citationCount,
             authors: Array.isArray(paper.authors) ? paper.authors.map((author) => clean(author.name)).filter(Boolean) : []
-        }))
-        .filter((paper) => paper.title);
-}
-
-async function fetchSemanticScholarJson({ base, query, limit, fields, headers }) {
-    const url = `${base}?query=${encodeURIComponent(query)}&limit=${limit}&fields=${encodeURIComponent(fields)}`;
-    const response = await fetch(url, { headers });
-
-    if (!response.ok) {
-        return null;
+          }))
+          .filter((paper) => paper.title);
+        return { query, papers, error: '' };
+      }
+      lastError = response.status === 429 ? 'rate-limited (HTTP 429).'
+        : (response.status === 401 || response.status === 403) && apiKey ? `API key was rejected (HTTP ${response.status}). Check SEMANTIC_SCHOLAR_API_KEY in .env.`
+          : `HTTP ${response.status}.`;
+      log('semanticScholar', `${response.status} for "${query}" (attempt ${attempt + 1}/${S2_MAX_RETRIES + 1})`);
+      if (response.status !== 429 && response.status < 500) break; // client errors will not improve on retry
+      const retryAfter = Number(response.headers.get('retry-after'));
+      if (retryAfter > 0) retryAfterMs = retryAfter * 1000;
+    } catch (error) {
+      lastError = error?.name === 'TimeoutError' ? 'timed out.' : `network error (${error?.message || error}).`;
     }
-
-    return response.json();
+    if (attempt < S2_MAX_RETRIES) {
+      // Exponential backoff with jitter: ~1s, 2s, 4s (or the server's Retry-After).
+      const delay = retryAfterMs ?? S2_BASE_BACKOFF_MS * 2 ** attempt + Math.floor(Math.random() * 500);
+      await sleep(delay * backoffScale());
+    }
+  }
+  return { query, papers: [], error: lastError };
 }
 
 async function fetchArxiv(query, limit) {
-    const endpoint = `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(query)}&start=0&max_results=${limit}&sortBy=relevance&sortOrder=descending`;
-    const response = await fetch(endpoint, {
-        headers: { Accept: 'application/atom+xml' }
-    });
+  const endpoint = `${arxivBaseUrl()}/query?search_query=all:${encodeURIComponent(query)}&start=0&max_results=${limit}&sortBy=relevance&sortOrder=descending`;
+  let xml;
+  try {
+    const response = await fetch(endpoint, { headers: { Accept: 'application/atom+xml' }, signal: AbortSignal.timeout(20000) });
+    if (!response.ok) return { query, papers: [], error: `HTTP ${response.status}.` };
+    xml = await response.text();
+  } catch (error) {
+    return { query, papers: [], error: error?.name === 'TimeoutError' ? 'timed out.' : `network error (${error?.message || error}).` };
+  }
 
-    if (!response.ok) {
-        return [];
-    }
-
-    const xml = await response.text();
-    const entries = [...xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)].map((match) => match[1]);
-
-    return entries
-        .map((entry) => {
-            const title = clean(decodeXml(readTag(entry, 'title')));
-            const summary = clean(decodeXml(readTag(entry, 'summary')));
-            const id = clean(readTag(entry, 'id'));
-            const year = Number(readTag(entry, 'published').slice(0, 4)) || '';
-            const authors = [...entry.matchAll(/<author>\s*<name>([\s\S]*?)<\/name>\s*<\/author>/g)]
-                .map((match) => clean(decodeXml(match[1])))
-                .filter(Boolean);
-
-            return normalizePaper({
-                source: 'arxiv',
-                query,
-                paperId: id,
-                doi: '',
-                title,
-                abstract: summary,
-                url: id,
-                venue: 'arXiv',
-                year,
-                citationCount: 0,
-                authors
-            });
-        })
-        .filter((paper) => paper.title);
+  const entries = [...xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)].map((match) => match[1]);
+  const papers = entries
+    .map((entry) => {
+      const id = clean(readTag(entry, 'id'));
+      return normalizePaper({
+        source: 'arxiv',
+        query,
+        paperId: id,
+        doi: '',
+        title: clean(decodeXml(readTag(entry, 'title'))),
+        abstract: clean(decodeXml(readTag(entry, 'summary'))),
+        url: id,
+        venue: 'arXiv',
+        year: Number(readTag(entry, 'published').slice(0, 4)) || '',
+        citationCount: 0,
+        authors: [...entry.matchAll(/<author>\s*<name>([\s\S]*?)<\/name>\s*<\/author>/g)]
+          .map((match) => clean(decodeXml(match[1])))
+          .filter(Boolean)
+      });
+    })
+    .filter((paper) => paper.title);
+  return { query, papers, error: '' };
 }
 
 function dedupePapers(papers) {
-    const map = new Map();
+  const map = new Map();
 
-    papers.forEach((paper) => {
-        const key = dedupeKey(paper);
-        const current = map.get(key);
+  papers.forEach((paper) => {
+    const key = dedupeKey(paper);
+    const current = map.get(key);
 
-        if (!current) {
-            map.set(key, { ...paper, queryHits: [paper.query] });
-            return;
-        }
-
-        const merged = {
-            ...current,
-            abstract: pickLonger(current.abstract, paper.abstract),
-            url: current.url || paper.url,
-            venue: current.venue || paper.venue,
-            year: current.year || paper.year,
-            citationCount: Math.max(Number(current.citationCount || 0), Number(paper.citationCount || 0)),
-            authors: current.authors.length ? current.authors : paper.authors,
-            queryHits: [...new Set([...current.queryHits, paper.query])],
-            source: current.source === paper.source ? current.source : 'mixed'
-        };
-
-        map.set(key, merged);
-    });
-
-    return [...map.values()];
-}
-
-async function rankAndSummarizePapers({ topic, rewrittenQueries, papers }) {
-    if (!papers.length) return [];
-    log('rankAndSummarizePapers', `${papers.length} papers | api=${isApiReady()} | model=${process.env.LLM_MODEL || 'none'}`);
-
-    if (!isApiReady()) {
-        return papers
-            .sort((a, b) => Number(b.citationCount || 0) - Number(a.citationCount || 0))
-            .slice(0, 24)
-            .map((paper, index) => ({
-                ...paper,
-                relevanceScore: Math.max(45, 100 - index * 2),
-                summary: fallbackSummary(paper),
-                whyRelevant: `Matched query themes: ${paper.queryHits.join(' | ') || topic}.`
-            }));
+    if (!current) {
+      map.set(key, { ...paper, queryHits: [paper.query] });
+      return;
     }
 
-    const prompt = {
+    map.set(key, {
+      ...current,
+      abstract: pickLonger(current.abstract, paper.abstract),
+      url: current.url || paper.url,
+      venue: current.venue || paper.venue,
+      year: current.year || paper.year,
+      citationCount: Math.max(Number(current.citationCount || 0), Number(paper.citationCount || 0)),
+      authors: current.authors.length ? current.authors : paper.authors,
+      queryHits: [...new Set([...current.queryHits, paper.query])],
+      source: current.source === paper.source ? current.source : 'mixed'
+    });
+  });
+
+  return [...map.values()];
+}
+
+async function rankAndSummarizePapers({ topic, queries, papers }) {
+  const unranked = () => papers
+    .slice()
+    .sort((a, b) => Number(b.citationCount || 0) - Number(a.citationCount || 0) || b.queryHits.length - a.queryHits.length)
+    .slice(0, MAX_RETURNED_PAPERS)
+    .map((paper) => ({ ...paper, relevanceScore: null, summary: '', whyRelevant: '' }));
+
+  if (!isLlmConfigured()) {
+    return { papers: unranked(), ranking: { ok: false, error: 'AI model is not configured.' } };
+  }
+
+  log('rank', `${papers.length} papers`);
+  try {
+    const result = await callLlmJson({
+      task: 'literature:rank-papers',
+      systemPrompt: 'You rank candidate papers for a research proposal and summarize each from its abstract only. Be terse. Return strict JSON.',
+      thinking: false,
+      temperature: 0.1,
+      payload: {
         topic,
-        queries: rewrittenQueries,
+        queries,
         papers: papers.map((paper) => ({
-            paperKey: dedupeKey(paper),
-            title: paper.title,
-            abstract: truncate(paper.abstract, 900),
-            venue: paper.venue,
-            year: paper.year,
-            citationCount: paper.citationCount,
-            queryHits: paper.queryHits
+          paperKey: dedupeKey(paper),
+          title: paper.title,
+          abstract: truncate(paper.abstract, 600),
+          year: paper.year,
+          citationCount: paper.citationCount
         })),
         outputContract: {
-            ranked: [
-                {
-                    paperKey: 'stable key from paperKey',
-                    relevanceScore: '0-100 integer',
-                    summary: '1-2 sentence summary',
-                    whyRelevant: '1 sentence fit-to-topic explanation'
-                }
-            ]
+          ranked: [
+            {
+              paperKey: 'paperKey exactly as given',
+              relevanceScore: '0-100 integer relevance to the topic',
+              summary: 'one sentence, at most 25 words',
+              whyRelevant: 'at most 15 words'
+            }
+          ]
         }
-    };
+      }
+    });
 
-    try {
-        const result = await callLlmJson(
-            'You rank candidate papers for a student research proposal and summarize each paper from metadata only. Return strict JSON.',
-            prompt
-        );
-
-        const rankedMap = new Map(
-            (Array.isArray(result.ranked) ? result.ranked : []).map((row) => [
-                clean(row.paperKey),
-                {
-                    relevanceScore: clampNumber(row.relevanceScore, 0, 100, 60),
-                    summary: clean(row.summary),
-                    whyRelevant: clean(row.whyRelevant)
-                }
-            ])
-        );
-
-        return papers
-            .map((paper) => {
-                const ranked = rankedMap.get(dedupeKey(paper));
-
-                return {
-                    ...paper,
-                    relevanceScore: ranked?.relevanceScore ?? Math.min(95, 35 + Number(paper.citationCount || 0) / 10),
-                    summary: ranked?.summary || fallbackSummary(paper),
-                    whyRelevant: ranked?.whyRelevant || `Potentially useful for ${topic} due to overlap with ${paper.queryHits.join(', ') || 'your queries'}.`
-                };
-            })
-            .sort((a, b) => Number(b.relevanceScore || 0) - Number(a.relevanceScore || 0))
-            .slice(0, 24);
-    } catch {
-        return papers
-            .sort((a, b) => Number(b.citationCount || 0) - Number(a.citationCount || 0))
-            .slice(0, 24)
-            .map((paper, index) => ({
-                ...paper,
-                relevanceScore: Math.max(45, 100 - index * 2),
-                summary: fallbackSummary(paper),
-                whyRelevant: `Matched query themes: ${paper.queryHits.join(' | ') || topic}.`
-            }));
-    }
-}
-
-async function callLlmJson(systemPrompt, payload) {
-    const model = clean(process.env.LLM_MODEL);
-
-    if (!model) {
-        throw new Error('LLM_MODEL is required for API-backed literature processing.');
-    }
-
-    const task = payload.topic ? (payload.papers ? 'rank-papers' : 'rewrite-queries') : 'unknown';
-    log('callLlmJson', `→ LLM request | model=${model} | task=${task}`);
-    const t0 = Date.now();
-
-    if (provider() === 'gemini') {
-        const baseUrl = clean(process.env.LLM_API_URL) || 'https://generativelanguage.googleapis.com/v1beta';
-        const endpoint = `${baseUrl.replace(/\/$/, '')}/models/${encodeURIComponent(model)}:generateContent`;
-        const response = await fetch(endpoint, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'x-goog-api-key': process.env.LLM_API_KEY
-            },
-            body: JSON.stringify({
-                systemInstruction: {
-                    parts: [{ text: systemPrompt }]
-                },
-                contents: [
-                    {
-                        role: 'user',
-                        parts: [{ text: JSON.stringify(payload, null, 2) }]
-                    }
-                ],
-                generationConfig: {
-                    temperature: 0.2,
-                    responseMimeType: 'application/json'
-                }
-            })
-        });
-
-        const data = await response.json();
-
-        if (!response.ok) {
-            throw new Error(data?.error?.message || `Gemini API returned ${response.status}`);
-        }
-
-        const content = data?.candidates?.[0]?.content?.parts
-            ?.map((part) => part.text)
-            .filter(Boolean)
-            .join('\n');
-
-        const parsed = parseJsonContent(content);
-        log('callLlmJson', `← LLM response | model=${model} | task=${task} | ${Date.now() - t0}ms | ${content?.length ?? 0} chars`);
-        return parsed;
-    }
-
-    const makeRequest = async (modelId) => {
-        const response = await fetch(process.env.LLM_API_URL, {
-            method: 'POST',
-            headers: {
-                Authorization: `Bearer ${process.env.LLM_API_KEY}`,
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-                model: modelId,
-                temperature: 0.2,
-                max_tokens: 4096,
-                messages: [
-                    { role: 'system', content: systemPrompt },
-                    { role: 'user', content: JSON.stringify(payload, null, 2) }
-                ]
-            })
-        });
-        const data = await response.json();
-        if (!response.ok) throw new Error(data?.error?.message || `API returned ${response.status}`);
-        const text = typeof data?.choices?.[0]?.message?.content === 'string'
-            ? data.choices[0].message.content
-            : JSON.stringify(data);
-        return text;
-    };
-
-    let content;
-    try {
-        content = await makeRequest(model);
-    } catch (error) {
-        const fallbackModel = clean(process.env.LLM_FALLBACK_MODEL) || 'meta-llama/llama-3.1-8b-instruct:free';
-        if (/requires more credits|can only afford|insufficient credits|balance|quota/i.test(error.message) && fallbackModel !== model) {
-            log('callLlmJson', `credit limit hit for ${model} → retrying with fallback ${fallbackModel}`);
-            content = await makeRequest(fallbackModel);
-        } else {
-            throw error;
-        }
-    }
-
-    const parsed = parseJsonContent(content);
-    log('callLlmJson', `← LLM response | model=${model} | task=${task} | ${Date.now() - t0}ms | ${content?.length ?? 0} chars`);
-    return parsed;
-}
-
-function summarizeSources(queryResults) {
-    const all = queryResults.flatMap((item) => item.papers);
-    const bySource = all.reduce(
-        (stats, paper) => {
-            stats[paper.source] = (stats[paper.source] || 0) + 1;
-            return stats;
-        },
-        {}
+    const rankedMap = new Map(
+      (Array.isArray(result.ranked) ? result.ranked : []).map((row) => [
+        clean(row.paperKey),
+        { relevanceScore: clampNumber(row.relevanceScore, 0, 100, null), summary: clean(row.summary), whyRelevant: clean(row.whyRelevant) }
+      ])
     );
+    if (!rankedMap.size) throw new Error('the model returned no rankings');
 
-    return {
-        semanticScholar: bySource['semantic-scholar'] || 0,
-        arxiv: bySource.arxiv || 0
-    };
+    const rankedPapers = papers
+      .map((paper) => {
+        const ranked = rankedMap.get(dedupeKey(paper));
+        return { ...paper, relevanceScore: ranked?.relevanceScore ?? null, summary: ranked?.summary || '', whyRelevant: ranked?.whyRelevant || '' };
+      })
+      .sort((a, b) => Number(b.relevanceScore ?? -1) - Number(a.relevanceScore ?? -1))
+      .slice(0, MAX_RETURNED_PAPERS);
+    return { papers: rankedPapers, ranking: { ok: true, error: '' } };
+  } catch (error) {
+    log('rank', `ranking failed: ${error.message}`);
+    return { papers: unranked(), ranking: { ok: false, error: error.message } };
+  }
 }
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 
 function normalizePaper(paper) {
     return {
@@ -450,10 +361,13 @@ function normalizePaper(paper) {
     };
 }
 
+// Keyed by normalized title so the same paper found on both Semantic Scholar
+// and arXiv (which use different IDs) collapses into one entry.
 function dedupeKey(paper) {
-    if (paper.paperId) return `pid:${paper.paperId.toLowerCase()}`;
+    const title = normalizeTitle(paper.title);
+    if (title) return `title:${title}`;
     if (paper.doi) return `doi:${paper.doi.toLowerCase()}`;
-    return `title:${normalizeTitle(paper.title)}`;
+    return `pid:${clean(paper.paperId).toLowerCase()}`;
 }
 
 function normalizeTitle(title) {
@@ -463,26 +377,21 @@ function normalizeTitle(title) {
         .trim();
 }
 
+// Used when AI query rewriting is off. Suffixes are generic research words;
+// avoid words like "review" that are also topics in some fields (e.g. "code review").
 function deterministicQueries(topic, count) {
     const base = clean(topic);
     const candidates = [
         base,
         `${base} survey`,
-        `${base} review`,
-        `${base} limitations`,
-        `${base} evaluation`,
-        `${base} benchmark`,
+        `${base} limitations challenges`,
+        `${base} benchmark evaluation`,
         `${base} recent advances`
     ];
 
     return [...new Set(candidates.map(clean).filter(Boolean))].slice(0, count);
 }
 
-function fallbackSummary(paper) {
-    const abstract = clean(paper.abstract);
-    if (!abstract) return 'Metadata-only record. Open the paper for full content.';
-    return truncate(abstract, 240);
-}
 
 function pickLonger(a, b) {
     return clean(a).length >= clean(b).length ? clean(a) : clean(b);
@@ -509,24 +418,6 @@ function truncate(value, max) {
     return `${text.slice(0, max - 1).trimEnd()}…`;
 }
 
-function parseJsonContent(content) {
-    const text = clean(content);
-
-    const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    if (fenced?.[1]) {
-        try { return JSON.parse(fenced[1]); } catch { /* fall through */ }
-    }
-
-    try { return JSON.parse(text); } catch { /* fall through */ }
-
-    const start = text.indexOf('{');
-    const end = text.lastIndexOf('}');
-    if (start !== -1 && end > start) {
-        try { return JSON.parse(text.slice(start, end + 1)); } catch { /* fall through */ }
-    }
-
-    return {};
-}
 
 function clampNumber(value, min, max, fallback) {
     const numeric = Number(value);
@@ -534,15 +425,7 @@ function clampNumber(value, min, max, fallback) {
     return Math.max(min, Math.min(max, Math.round(numeric)));
 }
 
-function provider() {
-    const raw = clean(process.env.LLM_PROVIDER).toLowerCase();
-    if (raw === 'gemini') return 'gemini';
-    return 'openai-compatible';
-}
 
-function isApiReady() {
-    return Boolean(clean(process.env.LLM_API_KEY) && clean(process.env.LLM_API_URL));
-}
 
 function clean(value) {
     return String(value || '').trim();

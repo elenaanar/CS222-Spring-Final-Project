@@ -327,6 +327,16 @@ textarea:focus {
   font-weight: 800;
 }
 
+.warning-list {
+  margin: 0 0 10px;
+  padding: 8px 12px 8px 28px;
+  border-left: 3px solid #d39b2a;
+  border-radius: 4px;
+  background: #fdf7e8;
+  color: #6b4d12;
+  font-size: 0.85rem;
+}
+
 .workflow-grid {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));

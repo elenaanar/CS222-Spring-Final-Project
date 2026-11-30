@@ -30,7 +30,7 @@ const DEFAULT_REQUIREMENTS = `Proposal must include:
 - Abstract
 - Motivation and gap
 - Project goal
-- Method or agent workflow
+- Method
 - Figure or diagram with caption
 - Expected results
 - Research milestones with timeline estimates
@@ -86,9 +86,8 @@ const SAVES_KEY = 'proposal-agent-saves-v1';
 const MAX_SAVES = 50;
 const EMPTY_LITERATURE = {
   topic: '',
-  mode: 'idle',
-  provider: '',
   queriesEnhanced: false,
+  warnings: [],
   queries: [],
   papers: [],
   sourceStats: { semanticScholar: 0, arxiv: 0 },
@@ -100,7 +99,7 @@ const EMPTY_GAP_RESULT = {
   paperCount: 0,
   paperAnalyses: [],
   explorationChecks: [],
-  rankedGaps: [],
+  suggestions: [],
   runMessage: ''
 };
 
@@ -122,6 +121,7 @@ function App() {
   const [runLog, setRunLog] = useState([]);
   const [status, setStatus] = useState('idle');
   const [error, setError] = useState('');
+  const [serverProblem, setServerProblem] = useState('');
   const [activeTab, setActiveTab] = useState('evaluation');
   const [suggestionIndex, setSuggestionIndex] = useState(0);
   const [decisionIndex, setDecisionIndex] = useState(0);
@@ -202,7 +202,7 @@ function App() {
       .sort((a, b) => Number(b.relevanceScore || 0) - Number(a.relevanceScore || 0));
   }, [literature.papers, selectedPaperIds]);
   const activeSelectedPaper = selectedPapers.find((paper) => paperStableId(paper) === activeSelectedPaperId) || selectedPapers[0] || null;
-  const activeGap = (gapResult.rankedGaps || []).find((gap) => gap.id === selectedGapId) || null;
+  const activeGap = (gapResult.suggestions || []).find((gap) => gap.id === selectedGapId) || null;
   const selectedSuggestion = figureSuggestions.find(s => s.id === selectedSuggestionId) || null;
   const latestReviewRound = reviewCycle.rounds[reviewCycle.rounds.length - 1] || null;
   const selectedCritiques = (latestReviewRound?.critiques || []).filter((critique) => reviewCycle.selectedCritiqueIds.includes(critique.id));
@@ -210,6 +210,18 @@ function App() {
   useEffect(() => {
     loadSavedMemory({ silent: true });
     setMemoryReady(true);
+  }, []);
+
+  // Check once on load that the API is up and the AI model is configured, so a
+  // broken setup is visible before the user starts a long step.
+  useEffect(() => {
+    fetch('/api/health')
+      .then((response) => response.json())
+      .then((health) => {
+        if (!health.ok) setServerProblem(`AI model is not configured on the server: ${(health.problems || []).join('; ')}. Agent steps will fail until .env is fixed.`);
+        else if (health.notice) setServerProblem(health.notice);
+      })
+      .catch(() => setServerProblem('Cannot reach the API server. Start it with npm run dev.'));
   }, []);
 
   // Clear all workspace state on logout (not on initial mount while auth is still loading).
@@ -356,7 +368,7 @@ function App() {
   }
 
   async function startSampleAgent() {
-    const sampleTopic = 'Citation-grounded agent for literature review workflows';
+    const sampleTopic = 'Cross-cultural generalization of music emotion recognition models';
     setTopicInput(sampleTopic);
     return startAgentForTopic(sampleTopic);
   }
@@ -400,7 +412,8 @@ function App() {
       setSelectedGapId('');
       setRunLog((current) => [
         ...current,
-        logEntry('Explore', `Retrieved ${literatureData.papers?.length || 0} deduplicated papers from ${literatureData.queries?.length || 0} query rewrites.`)
+        logEntry('Explore', `Retrieved ${literatureData.papers?.length || 0} deduplicated papers from ${literatureData.queries?.length || 0} queries.`),
+        ...(literatureData.warnings || []).map((warning) => logEntry('Warning', warning))
       ]);
       setActiveStage(1);
       setCustomNote('');
@@ -487,17 +500,11 @@ function App() {
       }, controller.signal);
       const nextPdfUrl = await exportPdfUrl(data.proposalLatex, project.title || 'proposal');
 
-      setResult((current) => ({
-        ...data,
-        // Keep the existing LLM-generated eval report if the new proposal fell back to a template
-        evaluationReport: (data.mode === 'local-fallback' && current?.evaluationReport && !current.evaluationReport.includes('local deterministic fallback'))
-          ? current.evaluationReport
-          : data.evaluationReport
-      }));
+      setResult(data);
       updatePdfUrl(nextPdfUrl);
       setRunLog((current) => [
         ...current,
-        logEntry('Draft', `Generated proposal using ${data.mode}.`),
+        logEntry('Draft', 'Generated proposal draft.'),
         logEntry('Review', `Coverage ${countCovered(data.complianceMatrix)}/${data.complianceMatrix?.length || 0}.`)
       ]);
       setActiveStage(3);
@@ -965,15 +972,15 @@ function App() {
     setError('');
 
     try {
-      const data = await postJson('/api/research-gaps', {
+      const data = await postJson('/api/continuations', {
         topic: topicInput || project.title || project.topic,
         papers: selectedPapers.map(curatedPaper)
       }, controller.signal);
       setGapResult({ ...EMPTY_GAP_RESULT, ...data });
-      setSelectedGapId(data.rankedGaps?.[0]?.id || '');
+      setSelectedGapId(data.suggestions?.[0]?.id || '');
       setRunLog((current) => [
         ...current,
-        logEntry('Continuation', data.runMessage || `Found ${data.rankedGaps?.length || 0} continuation suggestions.`)
+        logEntry('Continuation', data.runMessage || `Found ${data.suggestions?.length || 0} continuation suggestions.`)
       ]);
     } catch (requestError) {
       if (isAbortError(requestError)) {
@@ -1087,8 +1094,6 @@ function App() {
       const critiques = Array.isArray(data.critiques) ? data.critiques : [];
       const round = {
         id: `review-round-${Date.now()}`,
-        mode: data.mode || 'local-fallback',
-        provider: data.provider || 'template',
         summary: data.reviewSummary || 'Reviewer completed one critique pass.',
         critiques
       };
@@ -1420,7 +1425,7 @@ function App() {
           <h1>Research Proposal Agent</h1>
           <span className="status-pill">
             <Sparkles size={16} aria-hidden="true" />
-            {result?.mode || (fieldSuggestions.length ? 'structuring' : 'ready')}
+            {status !== 'idle' ? status : result ? 'draft ready' : fieldSuggestions.length ? 'structuring' : 'ready'}
           </span>
         </div>
 
@@ -1511,6 +1516,7 @@ function App() {
           </div>
 
 
+          {serverProblem ? <p className="error-banner">{serverProblem}</p> : null}
           {error ? <p className="error-banner">{error}</p> : null}
 
           {activeStage === 0 ? (
@@ -1597,6 +1603,11 @@ function App() {
                       </button>
                     </div>
                   </div>
+                  {literature.warnings?.length ? (
+                    <ul className="warning-list">
+                      {literature.warnings.map((warning) => <li key={warning}>{warning}</li>)}
+                    </ul>
+                  ) : null}
                   {literature.papers.length ? (
                     <>
                       <div className="literature-scroll literature-inline-card" aria-label="Retrieved papers">
@@ -1610,15 +1621,15 @@ function App() {
                                 <a href={paper.url || '#'} target="_blank" rel="noreferrer">
                                   {paper.title}
                                 </a>
-                                <span className="priority medium">{paper.relevanceScore || 0}</span>
+                                {paper.relevanceScore != null ? <span className="priority medium">{paper.relevanceScore}</span> : null}
                               </div>
                               <p className="paper-meta">
                                 {(paper.authors || []).slice(0, 3).join(', ') || 'Unknown authors'}
                                 {paper.year ? ` • ${paper.year}` : ''}
                                 {paper.venue ? ` • ${paper.venue}` : ''}
                               </p>
-                              <p>{paper.summary || paper.abstract || 'No summary available.'}</p>
-                              <small>{paper.whyRelevant || 'Potentially relevant to your topic.'}</small>
+                              <p>{paper.summary || paper.abstract || 'No abstract available.'}</p>
+                              {paper.whyRelevant ? <small>{paper.whyRelevant}</small> : null}
                               {literature.queriesEnhanced ? (
                                 <div className="paper-tags">
                                   {(paper.queryHits || []).slice(0, 3).map((query) => (
@@ -1845,9 +1856,9 @@ function App() {
                   </div>
                   <p className="gap-hint">Uses your selected papers to find continuation directions from limitations and future work.</p>
                   <p className="gap-hint">Selected papers: {selectedPaperCount} {selectedPaperCount < 3 ? '(select at least 3)' : ''}</p>
-                  {gapResult.rankedGaps?.length ? (
+                  {gapResult.suggestions?.length ? (
                     <ol className="gap-list">
-                      {gapResult.rankedGaps.map((gap) => {
+                      {gapResult.suggestions.map((gap) => {
                         const isAdopted = litCtx(project).continuationIdeas.some((idea) => idea.id === gap.id);
 
                         return (
@@ -1992,7 +2003,7 @@ function App() {
               <section className="workflow-panel review-panel">
                 <div className="artifact-toolbar">
                   <nav className="tabs" aria-label="Review artifacts">
-                    {[['evaluation', ListChecks, 'Evaluation'], ['matrix', ClipboardCheck, 'Matrix'], ['refine', PenLine, 'Refine'], ['citations', BookMarked, 'Citations'], ['figures', Image, 'Figures']].map(([id, Icon, label]) => (
+                    {[['evaluation', ListChecks, 'Evaluation'], ['matrix', ClipboardCheck, 'Matrix'], ['refine', PenLine, 'Refine'], ['citations', BookMarked, 'Citations']].map(([id, Icon, label]) => (
                       <button
                         key={id}
                         className={activeTab === id ? 'tab active' : 'tab'}
@@ -2588,17 +2599,46 @@ function App() {
   );
 }
 
+class ApiError extends Error {
+  constructor(data, status) {
+    super(formatApiError(data, status));
+    this.name = 'ApiError';
+    this.step = data?.step || '';
+    this.code = data?.code || '';
+    this.retryable = Boolean(data?.retryable);
+  }
+}
+
+function formatApiError(data, status) {
+  const headline = data?.error || `Request failed (HTTP ${status}).`;
+  const detail = data?.detail && data.detail !== data.error ? ` Details: ${data.detail}` : '';
+  const hint = data?.retryable ? ' You can try this step again.' : '';
+  return `${headline}${detail}${hint}`;
+}
+
 async function postJson(url, body, signal) {
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal
-  });
-  const data = await response.json();
+  let response;
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal
+    });
+  } catch (error) {
+    if (isAbortError(error)) throw error;
+    throw new ApiError({ error: 'Could not reach the server. Is the API running (npm run dev)?', code: 'server_unreachable', retryable: true }, 0);
+  }
+
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    data = { error: `The server returned an unreadable response (HTTP ${response.status}).` };
+  }
 
   if (!response.ok) {
-    throw new Error(data.detail || data.error || 'Request failed.');
+    throw new ApiError(data, response.status);
   }
 
   return data;
@@ -2735,8 +2775,6 @@ function compactResult(result) {
   if (!result) return null;
 
   return {
-    mode: result.mode,
-    provider: result.provider,
     proposalLatex: result.proposalLatex,
     complianceMatrix: result.complianceMatrix,
     evaluationReport: result.evaluationReport,
